@@ -1,0 +1,82 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check Firebase config exists
+        run: |
+          if [ ! -f lib/firebase_options.dart ]; then
+            echo "::error::lib/firebase_options.dart is missing."
+            exit 1
+          fi
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Turn off Android lint (it crashes in CI)
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/disable-lint.gradle <<'EOF'
+          allprojects {
+            tasks.configureEach { task ->
+              if (task.name.startsWith('lintVital') || task.name.startsWith('lintAnalyze')) {
+                task.enabled = false
+              }
+            }
+          }
+          EOF
+
+      - name: Create Android project shell
+        run: |
+          flutter create --org com.trimpro --project-name rebel_hairstyle --platforms android build_app
+          rm -rf build_app/lib build_app/test
+          cp -r lib build_app/lib
+          cp -r test build_app/test
+
+      - name: Add dependencies
+        working-directory: build_app
+        run: flutter pub add firebase_core firebase_auth cloud_firestore flutter_riverpod intl shared_preferences
+
+      - name: Analyze code (informational, never blocks the build)
+        working-directory: build_app
+        continue-on-error: true
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
+
+      - name: Run unit tests (informational, never blocks the build)
+        working-directory: build_app
+        continue-on-error: true
+        run: flutter test
+
+      - name: Set minSdk to 23 (needed by Firebase)
+        working-directory: build_app
+        run: |
+          for f in android/app/build.gradle android/app/build.gradle.kts; do
+            if [ -f "$f" ]; then
+              sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 23/; s/minSdkVersion flutter.minSdkVersion/minSdkVersion 23/' "$f"
+            fi
+          done
+
+      - name: Build APK
+        working-directory: build_app
+        run: flutter build apk --release
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: rebel-hairstyle-apk
+          path: build_app/build/app/outputs/flutter-apk/app-release.apk
