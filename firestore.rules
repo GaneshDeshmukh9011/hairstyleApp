@@ -1,0 +1,190 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+
+    function isAdmin() {
+      return signedIn() &&
+        exists(/databases/$(database)/documents/platform_admins/$(request.auth.uid));
+    }
+
+    function isOwnerOf(salonId) {
+      return signedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'owner' &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.salonId == salonId;
+    }
+
+    // A salon may use premium features only during a live trial or a paid plan.
+    function salonUsable(salonId) {
+      let s = get(/databases/$(database)/documents/salons/$(salonId)).data;
+      return (s.status == 'trial' && s.trialEndsAt > request.time)
+          || (s.status == 'active' && s.subscriptionEndsAt > request.time);
+    }
+
+    function ownerWrite(salonId) { return isOwnerOf(salonId) && salonUsable(salonId); }
+
+    // Only the Firebase Console can create admins. The app can never write here.
+    match /platform_admins/{id} {
+      allow read: if signedIn() && request.auth.uid == id;
+      allow write: if false;
+    }
+
+    // Plan prices: everyone signed in can read, only admins change them.
+    match /platform_settings/{id} {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+
+    // Platform revenue records.
+    match /subscriptions/{id} {
+      allow read, write: if isAdmin();
+    }
+
+    match /support_requests/{id} {
+      allow create: if signedIn()
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.status == 'open'
+        && isOwnerOf(request.resource.data.salonId);
+      allow read: if isAdmin() || (signedIn() && resource.data.ownerId == request.auth.uid);
+      allow update: if isAdmin();
+    }
+
+    match /users/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
+
+      allow create: if signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(
+             ['role', 'salonId', 'name', 'email', 'phone', 'createdAt'])
+        && request.resource.data.createdAt == request.time
+        && (
+          request.resource.data.role == 'customer'
+          || (
+            request.resource.data.role == 'owner'
+            && getAfter(/databases/$(database)/documents/salons/$(request.resource.data.salonId)).data.ownerId == request.auth.uid
+          )
+        );
+
+      // Users may edit their profile but never their role or salon.
+      allow update: if signedIn() && request.auth.uid == uid
+        && !request.resource.data.diff(resource.data).affectedKeys()
+             .hasAny(['role', 'salonId', 'createdAt']);
+      allow delete: if false;
+
+      // A customer's list of their own bookings (salonId + appointmentId).
+      match /bookingRefs/{refId} {
+        allow read, create, delete: if signedIn() && request.auth.uid == uid;
+      }
+    }
+
+    match /salons/{salonId} {
+      // Customers can discover trial/active salons. Owners and admins always see theirs.
+      allow read: if signedIn() && (
+        isAdmin() || isOwnerOf(salonId) || resource.data.status in ['trial', 'active']
+      );
+
+      // New salons must start as a ~14 day trial. Clients cannot pick any other plan.
+      allow create: if signedIn()
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.status == 'trial'
+        && request.resource.data.plan == 'trial'
+        && request.resource.data.trialEndsAt > request.time + duration.value(13, 'd')
+        && request.resource.data.trialEndsAt < request.time + duration.value(15, 'd')
+        && request.resource.data.createdAt == request.time
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.salonId == salonId;
+
+      // Owners can edit settings but never subscription fields.
+      allow update: if ownerWrite(salonId)
+        && !request.resource.data.diff(resource.data).affectedKeys()
+             .hasAny(['ownerId', 'ownerName', 'status', 'plan', 'trialEndsAt',
+                      'subscriptionEndsAt', 'createdAt']);
+
+      // Super Admin manages subscriptions.
+      allow update: if isAdmin();
+      allow delete: if false;
+
+      // ---- Public to signed-in users (customers need these to book) ----
+      match /services/{id} {
+        allow read: if signedIn();
+        allow write: if ownerWrite(salonId);
+      }
+      match /staff/{id} {
+        allow read: if signedIn();
+        allow write: if ownerWrite(salonId);
+      }
+      match /offers/{id} {
+        allow read: if signedIn();
+        allow write: if ownerWrite(salonId);
+      }
+
+      // ---- Owner only ----
+      match /bills/{id} {
+        allow read: if isOwnerOf(salonId);
+        allow write: if ownerWrite(salonId);
+      }
+      match /inventory/{id} {
+        allow read: if isOwnerOf(salonId);
+        allow write: if ownerWrite(salonId);
+        match /log/{logId} {
+          allow read: if isOwnerOf(salonId);
+          allow write: if ownerWrite(salonId);
+        }
+      }
+      match /expenses/{id} {
+        allow read: if isOwnerOf(salonId);
+        allow write: if ownerWrite(salonId);
+      }
+      match /subscription_history/{id} {
+        allow read: if isOwnerOf(salonId) || isAdmin();
+        allow write: if isAdmin();
+      }
+
+      // Customer records. A customer may create/update only their own record
+      // (document id = their uid) when booking.
+      match /customers/{customerId} {
+        allow read: if isOwnerOf(salonId);
+        allow write: if ownerWrite(salonId);
+        allow create, update: if signedIn() && request.auth.uid == customerId
+          && request.resource.data.keys().hasOnly(
+               ['name', 'phone', 'email', 'birthday', 'source', 'createdAt', 'updatedAt']);
+      }
+
+      // Appointments.
+      match /appointments/{id} {
+        allow read: if isOwnerOf(salonId)
+          || (signedIn() && resource.data.customerId == request.auth.uid);
+
+        allow create: if signedIn()
+          && request.resource.data.customerId == request.auth.uid
+          && request.resource.data.status == 'pending'
+          && request.resource.data.startAt > request.time
+          && salonUsable(salonId);
+
+        // Customers may only cancel or reschedule their own open bookings.
+        allow update: if signedIn()
+          && resource.data.customerId == request.auth.uid
+          && resource.data.status in ['pending', 'confirmed']
+          && request.resource.data.status in ['pending', 'cancelled']
+          && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['status', 'updatedAt', 'startAt', 'endAt', 'dateKey',
+                         'slotIds', 'staffId', 'staffName']);
+
+        allow write: if ownerWrite(salonId);
+      }
+
+      // Time slots: one document per staff + 30-minute block. A slot can be
+      // created but never updated, so two bookings can never share a slot.
+      match /slots/{slotId} {
+        allow read: if signedIn();
+        allow create: if (signedIn()
+            && request.resource.data.customerId == request.auth.uid
+            && salonUsable(salonId))
+          || ownerWrite(salonId);
+        allow delete: if (signedIn() && resource.data.customerId == request.auth.uid)
+          || ownerWrite(salonId);
+      }
+    }
+  }
+}
